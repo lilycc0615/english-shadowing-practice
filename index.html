@@ -500,13 +500,16 @@ function gradeSentence(targetEn, heardText){
   });
 }
 const ERR_INFO = {
-  "not-allowed":["麥克風權限被拒絕","請點網址列左邊的圖示 → 網站設定 → 麥克風改成「允許」，再重新整理頁面。"],
-  "service-not-allowed":["語音辨識服務被擋住","請確認用 Chrome 開啟、網路有連通，再試一次。"],
-  "network":["需要網路才能辨識","AI 辨識要連網，請確認網路正常後再試。"],
-  "audio-capture":["找不到麥克風","請確認麥克風有接好，並在 Chrome 設定裡選對麥克風裝置。"],
-  "no-speech":["沒有聽到聲音","請靠近麥克風、大聲一點，再唸一次。"],
-  "language-not-supported":["不支援這個語言","請更新 Chrome 後再試。"],
-  "unsupported-browser":["這個瀏覽器不支援 AI 語音辨識","請用電腦版 Chrome 開啟這一頁。"],
+  "not-allowed":["麥克風權限被拒絕","請允許麥克風：iPad 到「設定 → Safari → 麥克風」改成「允許」；電腦點網址列左邊圖示 → 網站設定 → 麥克風「允許」。改好重新整理頁面再試。"],
+  "service-not-allowed":["語音辨識服務被擋住","請確認網路有連通，再按一次試試。"],
+  "network":["需要網路才能辨識","AI 辨識要連網，請確認網路正常後再按一次。"],
+  "audio-capture":["找不到麥克風","請確認麥克風可用，再按一次試試。"],
+  "no-speech":["沒有聽到聲音","請靠近一點、大聲一點，再按一次唸給 AI 聽。"],
+  "no-speech-timeout":["沒聽到聲音","剛才沒有收到聲音，所以先停下來了。靠近一點、大聲一點，再按一次試試。"],
+  "start-timeout":["麥克風沒有啟動","再按一次試試；如果一直這樣，把這一頁重新整理一次。"],
+  "aborted":["錄音被中斷了","沒關係，再按一次「再試 AI 辨識」就好。"],
+  "language-not-supported":["不支援這個語言","請更新瀏覽器後再試。"],
+  "unsupported-browser":["這個瀏覽器不支援 AI 語音辨識","請用 Safari 或 Chrome 開啟這一頁。"],
 };
 function showRecError(panel, i, code){
   const info = ERR_INFO[code] || ["錄音檢查失敗","請再試一次；如果一直失敗，把錯誤代碼告訴大人。"];
@@ -518,7 +521,30 @@ function showRecError(panel, i, code){
   panel.querySelector("[data-retry]").onclick = ()=> startCheck(i);
   panel.querySelector("[data-listen-correct]").onclick = ()=> playSentence(i, false);
 }
-let activeCheck = null;
+/* Recognition session lifecycle.
+   iOS Safari quirk behind the "second click hangs" bug: after a result
+   or error, the old session may still hold the microphone for a while
+   (onend arrives late or never). Starting a new session right away
+   produced an onstart ("正在聽你說") that never delivered speech
+   events, and with no watchdog the panel hung forever.
+   Fix: track each session until its onend; a new click aborts the old
+   session and waits for its onend (1.5s cap) before starting; every
+   session has start/listening watchdogs that fail back to a retry
+   prompt instead of hanging. */
+let recSession = null;
+let checkSeq = 0;
+function markSessionEnded(sess){
+  if(sess.ended) return;
+  sess.ended = true;
+  sess.endWaiters.splice(0).forEach(fn=> fn());
+}
+function waitSessionEnd(sess, timeoutMs){
+  return new Promise(resolve=>{
+    if(!sess || sess.ended){ resolve(); return; }
+    const t = setTimeout(resolve, timeoutMs);
+    sess.endWaiters.push(()=>{ clearTimeout(t); resolve(); });
+  });
+}
 function stopAllPlayback(){
   stopPart1();
   stopCurrent();
@@ -527,42 +553,91 @@ function startCheck(i){
   const panel = $("rec-panel-"+i);
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if(!SR){ showRecError(panel, i, "unsupported-browser"); return; }
-  if(activeCheck) return;
+  const seq = ++checkSeq;
   /* Stop every sound the page is making first, so the microphone
      cannot hear the page itself (Shadow/Listen/Part 1/word audio). */
   stopAllPlayback();
   panel.className = "rec-panel show";
   panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>準備好…等播放停下來，看到「正在聽你說」再開始唸。</div>
     <div class="rec-sentence">${lesson().sentences[i].en}</div>`;
+  /* Release any previous session before starting a new one, and let
+     speaker audio die away (900ms). Both waits run in parallel. */
+  const prev = recSession;
+  if(prev && !prev.ended){ try{ prev.rec.abort(); }catch(e){} }
+  Promise.all([
+    waitSessionEnd(prev, 1500),
+    new Promise(r=> setTimeout(r, 900)),
+  ]).then(()=>{
+    if(seq !== checkSeq) return; /* a newer click superseded this one */
+    beginCheck(i, panel, SR, seq);
+  });
+}
+function beginCheck(i, panel, SR, seq){
   const rec = new SR();
   rec.lang = "en-US";
   rec.interimResults = true;
   rec.maxAlternatives = 1;
-  activeCheck = rec;
-  let finished = false;
+  rec.continuous = false;
+  const sess = {rec, done:false, ended:false, endWaiters:[]};
+  recSession = sess;
   let startedAt = 0;
   let heardSpeechStart = false;
-  const finish = ()=>{ finished = true; if(activeCheck === rec) activeCheck = null; };
-  rec.onstart = ()=>{
-    startedAt = Date.now();
-    panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>正在聽你說…請大聲唸出這句</div>
-      <div class="rec-sentence">${lesson().sentences[i].en}</div>
-      <div class="rec-sub">唸完停一下，AI 就會幫你檢查每個字。</div>`;
+  let startWatchdog = null;
+  let listenWatchdog = null;
+  const clearWatchdogs = ()=>{
+    clearTimeout(startWatchdog); clearTimeout(listenWatchdog);
+    startWatchdog = listenWatchdog = null;
   };
-  rec.onspeechstart = ()=>{ heardSpeechStart = true; };
+  const isCurrent = ()=> seq === checkSeq;
+  /* Terminal failure: clean up, release the mic, show a retry prompt.
+     Never leave the panel sitting on "正在聽你說". */
+  const fail = code=>{
+    if(sess.done) return;
+    sess.done = true;
+    clearWatchdogs();
+    try{ rec.abort(); }catch(e){}
+    if(isCurrent()) showRecError(panel, i, code);
+  };
+  /* If speech is happening, give the final result time to arrive;
+     if nothing happens at all, fail back to a retry prompt. */
+  const armListenWatchdog = ms=>{
+    clearTimeout(listenWatchdog);
+    listenWatchdog = setTimeout(()=> fail("no-speech-timeout"), ms);
+  };
+  rec.onstart = ()=>{
+    if(sess.done) return;
+    clearTimeout(startWatchdog); startWatchdog = null;
+    startedAt = Date.now();
+    if(isCurrent()){
+      panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>正在聽你說…請大聲唸出這句</div>
+        <div class="rec-sentence">${lesson().sentences[i].en}</div>
+        <div class="rec-sub">唸完停一下，AI 就會幫你檢查每個字。</div>`;
+    }
+    armListenWatchdog(9000);
+  };
+  rec.onspeechstart = ()=>{
+    heardSpeechStart = true;
+    if(!sess.done) armListenWatchdog(8000);
+  };
   rec.onresult = ev=>{
+    if(sess.done) return;
     const res = ev.results[ev.results.length-1];
-    if(!res.isFinal || finished) return;
-    finish();
+    if(!res.isFinal){ armListenWatchdog(8000); return; }
+    sess.done = true;
+    clearWatchdogs();
+    /* End the session promptly so the mic is released before any
+       retry; the next click still waits for onend. */
+    try{ rec.stop(); }catch(e){}
+    if(!isCurrent()) return;
     const heard = res[0].transcript;
     const elapsed = startedAt ? Date.now() - startedAt : 9999;
     const target = lesson().sentences[i].en;
     /* Self-hearing guard: a complete exact match returned almost
        instantly, with no detected speech start, is almost certainly
-       the computer's own speaker audio, not the child. */
+       the device's own speaker audio, not the child. */
     if(elapsed < 1000 && !heardSpeechStart &&
        normWords(heard).join(" ") === normWords(target).join(" ")){
-      panel.innerHTML = `<div class="rec-error"><b>好像聽到的是電腦的聲音</b><br>
+      panel.innerHTML = `<div class="rec-error"><b>好像聽到的是裝置的聲音</b><br>
         辨識太快就聽完整句了，可能是麥克風收到了喇叭的聲音。請等播放完全停下，再按一次、自己唸給 AI 聽。
         <div><button class="small-btn purple" data-retry="${i}">● 再唸一次檢查</button></div></div>`;
       panel.querySelector("[data-retry]").onclick = ()=> startCheck(i);
@@ -571,20 +646,29 @@ function startCheck(i){
     showGrade(panel, i, heard);
   };
   rec.onerror = ev=>{
-    if(finished) return;
-    finish();
-    showRecError(panel, i, ev.error || "unknown");
+    if(sess.done) return;
+    fail(ev.error || "unknown");
   };
   rec.onend = ()=>{
-    if(!finished){ finish(); showRecError(panel, i, "no-speech"); }
+    markSessionEnded(sess);
+    if(!sess.done){
+      sess.done = true;
+      clearWatchdogs();
+      if(isCurrent()) showRecError(panel, i, "no-speech");
+    }
   };
-  /* Wait for speaker audio to die away, then start recognition.
-     This is the ONLY microphone permission request in the check flow. */
-  setTimeout(()=>{
-    if(activeCheck !== rec) return;
-    try{ rec.start(); }
-    catch(e){ finish(); showRecError(panel, i, e.name || "unknown"); }
-  }, 900);
+  /* This is the ONLY microphone permission request in the check flow. */
+  try{
+    rec.start();
+    startWatchdog = setTimeout(()=>{
+      if(!startedAt) fail("start-timeout");
+    }, 5000);
+  }catch(e){
+    sess.done = true;
+    clearWatchdogs();
+    markSessionEnded(sess); /* never started; don't block the next click */
+    if(isCurrent()) showRecError(panel, i, e.name || "unknown");
+  }
 }
 function showGrade(panel, i, heard){
   const s = lesson().sentences[i];
