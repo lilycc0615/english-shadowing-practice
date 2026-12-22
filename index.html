@@ -519,7 +519,6 @@ function showRecError(panel, i, code){
   panel.querySelector("[data-listen-correct]").onclick = ()=> playSentence(i, false);
 }
 let activeCheck = null;
-let checkSeq = 0;
 function stopAllPlayback(){
   stopPart1();
   stopCurrent();
@@ -530,53 +529,34 @@ function startCheck(i){
   if(!SR){ showRecError(panel, i, "unsupported-browser"); return; }
   if(activeCheck) return;
   /* Stop every sound the page is making first, so the microphone
-     cannot hear the page itself (Shadow/Listen/Part 1/word audio).
-     This also cancels any pending speechSynthesis utterance, so it
-     must happen BEFORE we queue the TTS sentence below. */
+     cannot hear the page itself (Shadow/Listen/Part 1/word audio). */
   stopAllPlayback();
-  /* Clear stale panels on other sentence cards. */
-  document.querySelectorAll(".rec-panel").forEach(p=>{
-    if(p !== panel){ p.className = "rec-panel"; p.innerHTML = ""; }
-  });
-  const target = lesson().sentences[i].en;
-  const sessionId = ++checkSeq;
+  panel.className = "rec-panel show";
+  panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>準備好…等播放停下來，看到「正在聽你說」再開始唸。</div>
+    <div class="rec-sentence">${lesson().sentences[i].en}</div>`;
   const rec = new SR();
   rec.lang = "en-US";
-  rec.continuous = false;
   rec.interimResults = true;
   rec.maxAlternatives = 1;
   activeCheck = rec;
   let finished = false;
-  let started = false;
   let startedAt = 0;
   let heardSpeechStart = false;
-  let watchdog = null;
-  let ttsTimer = null;
-  const isCurrent = ()=> sessionId === checkSeq;
-  const finish = ()=>{
-    finished = true;
-    if(watchdog){ clearTimeout(watchdog); watchdog = null; }
-    if(ttsTimer){ clearTimeout(ttsTimer); ttsTimer = null; }
-    if(activeCheck === rec) activeCheck = null;
-  };
-  const showListening = ()=>{
-    panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>正在聽你說…請大聲唸出這句</div>
-      <div class="rec-sentence">${target}</div>
-      <div class="rec-sub">唸完停一下，AI 就會幫你檢查每個字。</div>`;
-  };
+  const finish = ()=>{ finished = true; if(activeCheck === rec) activeCheck = null; };
   rec.onstart = ()=>{
-    if(finished || !isCurrent()) return;
     startedAt = Date.now();
-    showListening();
+    panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>正在聽你說…請大聲唸出這句</div>
+      <div class="rec-sentence">${lesson().sentences[i].en}</div>
+      <div class="rec-sub">唸完停一下，AI 就會幫你檢查每個字。</div>`;
   };
   rec.onspeechstart = ()=>{ heardSpeechStart = true; };
   rec.onresult = ev=>{
-    if(finished || !isCurrent()) return;
     const res = ev.results[ev.results.length-1];
-    if(!res.isFinal) return;
+    if(!res.isFinal || finished) return;
     finish();
     const heard = res[0].transcript;
     const elapsed = startedAt ? Date.now() - startedAt : 9999;
+    const target = lesson().sentences[i].en;
     /* Self-hearing guard: a complete exact match returned almost
        instantly, with no detected speech start, is almost certainly
        the computer's own speaker audio, not the child. */
@@ -591,63 +571,20 @@ function startCheck(i){
     showGrade(panel, i, heard);
   };
   rec.onerror = ev=>{
-    if(finished || !isCurrent()) return;
+    if(finished) return;
     finish();
     showRecError(panel, i, ev.error || "unknown");
   };
   rec.onend = ()=>{
-    if(finished || !isCurrent()) return;
-    finish();
-    showRecError(panel, i, "no-speech");
+    if(!finished){ finish(); showRecError(panel, i, "no-speech"); }
   };
-  /* iPadOS 27 Safari workaround (WebKit bugs 326069/321436):
-     recognition sessions after the first, or after <audio> playback,
-     open the microphone but receive silence. The field-verified fix
-     is to speak one utterance with speechSynthesis immediately
-     before each session and start recognition the moment it ends,
-     and to NEVER cut a session short with stop()/abort() — doing
-     so pushes the recognizer into the deaf state. So: no stop, no
-     abort, no auto-retry anywhere in this flow. */
-  const beginRecognition = ()=>{
-    if(started || finished || !isCurrent()) return;
-    started = true;
-    if(ttsTimer){ clearTimeout(ttsTimer); ttsTimer = null; }
-    showListening();
+  /* Wait for speaker audio to die away, then start recognition.
+     This is the ONLY microphone permission request in the check flow. */
+  setTimeout(()=>{
+    if(activeCheck !== rec) return;
     try{ rec.start(); }
-    catch(e){ finish(); showRecError(panel, i, e.name || "unknown"); return; }
-    /* UI watchdog only: if nothing comes back in ~15s, restore the
-       panel so the button works again. The session itself is left
-       alone to end on its own; late events from it are ignored via
-       the session id / finished flag. */
-    watchdog = setTimeout(()=>{
-      if(finished || !isCurrent()) return;
-      finish();
-      panel.className = "rec-panel show";
-      panel.innerHTML = `<div class="rec-error"><b>這次沒聽到聲音</b><br>
-        休息一下，再按一次試試。
-        <div><button class="small-btn purple" data-retry="${i}">● 再唸一次檢查</button>
-        <button class="small-btn blue" data-listen-correct="${i}">▶ 聽正確發音</button></div></div>`;
-      panel.querySelector("[data-retry]").onclick = ()=> startCheck(i);
-      panel.querySelector("[data-listen-correct]").onclick = ()=> playSentence(i, false);
-    }, 15000);
-  };
-  panel.className = "rec-panel show";
-  if(window.speechSynthesis && window.SpeechSynthesisUtterance){
-    panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>先聽 AI 唸一次，唸完換你唸。</div>
-      <div class="rec-sentence">${target}</div>`;
-    const u = new SpeechSynthesisUtterance(target);
-    u.lang = "en-US";
-    u.rate = 0.9;
-    u.onend = beginRecognition;
-    u.onerror = beginRecognition;
-    /* Insurance: if TTS never reports back, start anyway (once). */
-    ttsTimer = setTimeout(beginRecognition, 6000);
-    try{ speechSynthesis.speak(u); }
-    catch(e){ beginRecognition(); }
-  } else {
-    /* No speechSynthesis: fall back to starting recognition directly. */
-    beginRecognition();
-  }
+    catch(e){ finish(); showRecError(panel, i, e.name || "unknown"); }
+  }, 900);
 }
 function showGrade(panel, i, heard){
   const s = lesson().sentences[i];
