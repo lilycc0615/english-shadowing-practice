@@ -166,7 +166,7 @@ body{font-family:"Noto Sans TC",system-ui,"PingFang TC","Microsoft JhengHei",san
   </div>
   <div class="flow">
     <div><b style="color:var(--pink)">Part 1</b> <span class="t">先聽整篇</span><p>按一次播放，把 12 句從頭聽到尾，先知道整篇在說什麼</p></div>
-    <div><b style="color:var(--blue)">Part 2</b> <span class="t">跟讀</span><p>一句一句練：聽一次、Shadow 跟讀一次、錄音檢查發音</p></div>
+    <div><b style="color:var(--blue)">Part 2</b> <span class="t">跟讀</span><p>一句一句練：Shadow 跟讀兩次、錄音檢查發音</p></div>
     <div><b style="color:var(--green)">Part 3</b> <span class="t">小遊戲</span><p>翻譯連連看：只有 2 顆愛心，配錯扣愛心，想清楚再按</p></div>
   </div>
 
@@ -184,7 +184,7 @@ body{font-family:"Noto Sans TC",system-ui,"PingFang TC","Microsoft JhengHei",san
   </div>
 
   <div class="part-head" id="part2Head"><span class="badge blue">PART 2</span><h2>跟讀</h2></div>
-  <p class="part-desc">一句一句來：先按「聽」，再按「Shadow 跟讀」——音檔說一次、留 5 秒空白，輪到你大聲說一次。唸完按「錄音檢查發音」，讓 AI 幫你抓出唸錯的字。每句下面只有一兩行發音提醒，看最容易唸錯的字就好。</p>
+  <p class="part-desc">一句一句來：按「Shadow 跟讀」兩次——音檔說一次、留 5 秒空白，輪到你大聲說一次。唸完按「錄音檢查發音」，讓 AI 幫你抓出唸錯的字。每句下面只有一兩行發音提醒，看最容易唸錯的字就好。</p>
   <div class="progress-sticky">
     <div class="progress-top"><span>完成進度</span><span class="count" id="progressText"></span><button class="btn pill zh-toggle">隱藏中文</button></div>
     <div class="progress-wrap"><div id="progressBar"></div></div>
@@ -309,7 +309,7 @@ function renderPart2(){
         <div class="word-tip-slot" id="tip-${i}"></div>
         <div class="state-bar" id="state-${i}"></div>
         <div class="card-btns">
-          <button class="btn blue" data-listen="${i}">▶ 聽 Listen<small>先聽一次</small></button>
+          <button class="btn blue" data-shadow="${i}">▶ Shadow 跟讀<small>聽一次，空白時換你說</small></button>
           <button class="btn orange" data-shadow="${i}">▶ Shadow 跟讀<small>聽一次，空白時換你說</small></button>
           <button class="btn purple rec" data-rec="${i}">● 錄音檢查發音<small>AI 聽你唸，糾正唸錯的字</small></button>
         </div>
