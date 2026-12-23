@@ -462,9 +462,9 @@ function togglePart1(){
   if(p1.playing && p1.paused){ p1PlaySentence(p1.idx); return; }
   p1PlaySentence(0);
 }
-/* AI check: single permission path — only SpeechRecognition asks for
-   the microphone. No separate pre-request, no record fallback, so one
-   click produces at most one permission prompt. */
+/* AI check: MediaRecorder recording uploaded to a Cloudflare Worker
+   (Workers AI Whisper) for transcription — bypasses the iPadOS
+   Safari SpeechRecognition hang (WebKit 326069/321436). */
 const NUM_WORDS = ["zero","one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen","twenty"];
 const CONTRACTIONS = {"i'm":"i am","don't":"do not","can't":"can not","cannot":"can not","it's":"it is","we're":"we are","i've":"i have","didn't":"did not","doesn't":"does not","isn't":"is not","aren't":"are not","won't":"will not","let's":"let us","that's":"that is","there's":"there is"};
 function normWords(text){
@@ -487,32 +487,31 @@ function lev(a,b){
     d[i][j]=Math.min(d[i-1][j]+1, d[i][j-1]+1, d[i-1][j-1]+(a[i-1]===b[j-1]?0:1));
   return d[m][n];
 }
+const HOMOPHONES = {"sea":"see","see":"sea","sun":"son","son":"sun","there":"their","their":"there","where":"wear","wear":"where","hear":"here","here":"hear","right":"write","write":"right","two":"too","too":"two","for":"four","four":"for","ate":"eight","eight":"ate","hour":"our","our":"hour","by":"buy","buy":"by","know":"no","no":"know","week":"weak","weak":"week","read":"red","red":"read","blue":"blew","blew":"blue","pair":"pear","pear":"pair","flour":"flower","flower":"flour","great":"grate","grate":"great","plain":"plane","plane":"plain","sail":"sale","sale":"sail","tail":"tale","tale":"tail","wait":"weight","weight":"wait","wood":"would","would":"wood","one":"won","won":"one","new":"knew","knew":"new","meet":"meat","meat":"meet","piece":"peace","peace":"piece","whole":"hole","hole":"whole","allowed":"aloud","aloud":"allowed","brake":"break","break":"brake","cell":"sell","sell":"cell","dear":"deer","deer":"dear","fair":"fare","fare":"fair","hair":"hare","hare":"hair","mail":"male","male":"mail","night":"knight","knight":"night","road":"rode","rode":"road","scene":"seen","seen":"scene","stair":"stare","stare":"stair","steal":"steel","steel":"steal","threw":"through","through":"threw","waste":"waist","waist":"waste","weather":"whether","whether":"weather","which":"witch","witch":"which","your":"you're"};
 function gradeSentence(targetEn, heardText){
-  /* Strict: a word is green only if exactly that word was heard
-     (case/punctuation ignored; numbers and contractions normalized
-     in normWords). Near-miss spellings no longer count. */
+  /* Loosened for cloud ASR + child non-native speech: exact match,
+     homophone, or small edit distance all count as good, so a
+     correctly-read word is not marked red for a recognizer slip. */
   const target = normWords(targetEn), heard = normWords(heardText);
   const used = new Array(heard.length).fill(false);
+  const close = (w,h)=> h===w || HOMOPHONES[w]===h ||
+    (w.length>=4 && lev(w,h)<=1) || (w.length>=7 && lev(w,h)<=2);
   return target.map(w=>{
-    const j = heard.findIndex((h,k)=> !used[k] && h===w);
+    let j = heard.findIndex((h,k)=> !used[k] && h===w);
+    if(j<0) j = heard.findIndex((h,k)=> !used[k] && close(w,h));
     if(j>=0){ used[j]=true; return {word:w, level:"good"}; }
     return {word:w, level:"bad"};
   });
 }
-const ERR_INFO = {
-  "not-allowed":["麥克風權限被拒絕","請點網址列左邊的圖示 → 網站設定 → 麥克風改成「允許」，再重新整理頁面。"],
-  "service-not-allowed":["語音辨識服務被擋住","請確認用 Chrome 開啟、網路有連通，再試一次。"],
-  "network":["需要網路才能辨識","AI 辨識要連網，請確認網路正常後再試。"],
-  "audio-capture":["找不到麥克風","請確認麥克風有接好，並在 Chrome 設定裡選對麥克風裝置。"],
-  "no-speech":["沒有聽到聲音","請靠近麥克風、大聲一點，再唸一次。"],
-  "language-not-supported":["不支援這個語言","請更新 Chrome 後再試。"],
-  "unsupported-browser":["這個瀏覽器不支援 AI 語音辨識","請用電腦版 Chrome 開啟這一頁。"],
-};
+const ASR_URL = "https://english-shadowing-asr.lilycc0615.workers.dev/transcribe";
 function showRecError(panel, i, code){
-  const info = ERR_INFO[code] || ["錄音檢查失敗","請再試一次；如果一直失敗，把錯誤代碼告訴大人。"];
+  const info = {
+    "not-allowed":["麥克風權限被拒絕","請點網址列左邊的圖示 → 網站設定 → 麥克風改成「允許」，再重新整理頁面。"],
+    "no-mic":["找不到麥克風","請確認麥克風有接好，再試一次。"],
+    "unsupported":["這個瀏覽器不支援錄音","請用 Safari 或 Chrome 開啟這一頁。"],
+  }[code] || ["這次沒聽到聲音","再按一次試試，靠近一點、大聲一點唸。"];
   panel.className = "rec-panel show";
-  panel.innerHTML = `<div class="rec-error"><b>${info[0]}</b><br>${info[1]}<br>
-    <span class="err-code">錯誤代碼：${code}（如果還是不能用，把這行告訴大人或 Muse）</span>
+  panel.innerHTML = `<div class="rec-error"><b>${info[0]}</b><br>${info[1]}
     <div><button class="small-btn purple" data-retry="${i}">● 再試 AI 辨識</button>
     <button class="small-btn blue" data-listen-correct="${i}">▶ 聽正確發音</button></div></div>`;
   panel.querySelector("[data-retry]").onclick = ()=> startCheck(i);
@@ -523,68 +522,99 @@ function stopAllPlayback(){
   stopPart1();
   stopCurrent();
 }
-function startCheck(i){
+function encodeWav16k(audioBuffer){
+  const rate = 16000, srcRate = audioBuffer.sampleRate;
+  const len = Math.floor(audioBuffer.duration * rate);
+  const mono = new Float32Array(len);
+  const chans = [];
+  for(let c=0;c<audioBuffer.numberOfChannels;c++) chans.push(audioBuffer.getChannelData(c));
+  for(let i=0;i<len;i++){
+    const pos = i * srcRate / rate, i0 = Math.floor(pos), frac = pos - i0;
+    let v = 0;
+    for(const ch of chans){
+      const a = ch[Math.min(i0, ch.length-1)] || 0;
+      const b = ch[Math.min(i0+1, ch.length-1)] || 0;
+      v += a + (b-a)*frac;
+    }
+    mono[i] = v / chans.length;
+  }
+  const buf = new ArrayBuffer(44 + len*2), dv = new DataView(buf);
+  const wstr = (o,s)=>{ for(let i=0;i<s.length;i++) dv.setUint8(o+i, s.charCodeAt(i)); };
+  wstr(0,"RIFF"); dv.setUint32(4, 36+len*2, true); wstr(8,"WAVEfmt ");
+  dv.setUint32(16,16,true); dv.setUint16(20,1,true); dv.setUint16(22,1,true);
+  dv.setUint32(24,rate,true); dv.setUint32(28,rate*2,true);
+  dv.setUint16(32,2,true); dv.setUint16(34,16,true);
+  wstr(36,"data"); dv.setUint32(40,len*2,true);
+  for(let i=0;i<len;i++){
+    const s = Math.max(-1, Math.min(1, mono[i]));
+    dv.setInt16(44+i*2, s<0 ? s*0x8000 : s*0x7FFF, true);
+  }
+  return new Blob([buf], {type:"audio/wav"});
+}
+async function startCheck(i){
   const panel = $("rec-panel-"+i);
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if(!SR){ showRecError(panel, i, "unsupported-browser"); return; }
   if(activeCheck) return;
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined"){
+    showRecError(panel, i, "unsupported"); return;
+  }
+  const check = {done:false};
+  activeCheck = check;
+  const finish = ()=>{ check.done = true; if(activeCheck === check) activeCheck = null; };
   /* Stop every sound the page is making first, so the microphone
      cannot hear the page itself (Shadow/Listen/Part 1/word audio). */
   stopAllPlayback();
   panel.className = "rec-panel show";
   panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>準備好…等播放停下來，看到「正在聽你說」再開始唸。</div>
     <div class="rec-sentence">${lesson().sentences[i].en}</div>`;
-  const rec = new SR();
-  rec.lang = "en-US";
-  rec.interimResults = true;
-  rec.maxAlternatives = 1;
-  activeCheck = rec;
-  let finished = false;
-  let startedAt = 0;
-  let heardSpeechStart = false;
-  const finish = ()=>{ finished = true; if(activeCheck === rec) activeCheck = null; };
-  rec.onstart = ()=>{
-    startedAt = Date.now();
-    panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>正在聽你說…請大聲唸出這句</div>
-      <div class="rec-sentence">${lesson().sentences[i].en}</div>
-      <div class="rec-sub">唸完停一下，AI 就會幫你檢查每個字。</div>`;
-  };
-  rec.onspeechstart = ()=>{ heardSpeechStart = true; };
-  rec.onresult = ev=>{
-    const res = ev.results[ev.results.length-1];
-    if(!res.isFinal || finished) return;
+  let stream;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({audio:true});
+  }catch(e){
     finish();
-    const heard = res[0].transcript;
-    const elapsed = startedAt ? Date.now() - startedAt : 9999;
-    const target = lesson().sentences[i].en;
-    /* Self-hearing guard: a complete exact match returned almost
-       instantly, with no detected speech start, is almost certainly
-       the computer's own speaker audio, not the child. */
-    if(elapsed < 1000 && !heardSpeechStart &&
-       normWords(heard).join(" ") === normWords(target).join(" ")){
-      panel.innerHTML = `<div class="rec-error"><b>好像聽到的是電腦的聲音</b><br>
-        辨識太快就聽完整句了，可能是麥克風收到了喇叭的聲音。請等播放完全停下，再按一次、自己唸給 AI 聽。
-        <div><button class="small-btn purple" data-retry="${i}">● 再唸一次檢查</button></div></div>`;
-      panel.querySelector("[data-retry]").onclick = ()=> startCheck(i);
-      return;
+    showRecError(panel, i, e && e.name === "NotAllowedError" ? "not-allowed" : "no-mic");
+    return;
+  }
+  const stopTracks = ()=> stream.getTracks().forEach(t=> t.stop());
+  await new Promise(r=> setTimeout(r, 500));
+  if(check.done){ stopTracks(); return; }
+  const chunks = [];
+  let recorder;
+  try{ recorder = new MediaRecorder(stream); }
+  catch(e){ stopTracks(); finish(); showRecError(panel, i, "unsupported"); return; }
+  recorder.ondataavailable = ev=>{ if(ev.data && ev.data.size) chunks.push(ev.data); };
+  const autoStop = setTimeout(()=>{ if(recorder.state === "recording") recorder.stop(); }, 10000);
+  recorder.onstop = async ()=>{
+    clearTimeout(autoStop);
+    stopTracks();
+    panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>AI 正在聽你剛才唸的…等一下下</div>
+      <div class="rec-sentence">${lesson().sentences[i].en}</div>`;
+    try{
+      const blob = new Blob(chunks, {type: recorder.mimeType || "audio/mp4"});
+      const AC = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AC();
+      const audioBuffer = await ctx.decodeAudioData(await blob.arrayBuffer());
+      if(ctx.close) ctx.close();
+      const wav = encodeWav16k(audioBuffer);
+      const resp = await fetch(ASR_URL, {method:"POST", headers:{"Content-Type":"audio/wav"}, body:wav});
+      if(!resp.ok) throw new Error("asr " + resp.status);
+      const data = await resp.json();
+      const heard = (data && data.text ? String(data.text) : "").trim();
+      finish();
+      if(!heard){ showRecError(panel, i, "no-speech"); return; }
+      showGrade(panel, i, heard);
+    }catch(e){
+      finish();
+      showRecError(panel, i, "network");
     }
-    showGrade(panel, i, heard);
   };
-  rec.onerror = ev=>{
-    if(finished) return;
-    finish();
-    showRecError(panel, i, ev.error || "unknown");
+  panel.innerHTML = `<div class="rec-live"><span class="rec-dot"></span>正在聽你說…請大聲唸出這句，唸完按下面的按鈕</div>
+    <div class="rec-sentence">${lesson().sentences[i].en}</div>
+    <div><button class="small-btn purple" data-stop-rec="${i}">■ 唸完了，送出檢查</button></div>`;
+  panel.querySelector("[data-stop-rec]").onclick = ()=>{
+    if(recorder.state === "recording") recorder.stop();
   };
-  rec.onend = ()=>{
-    if(!finished){ finish(); showRecError(panel, i, "no-speech"); }
-  };
-  /* Wait for speaker audio to die away, then start recognition.
-     This is the ONLY microphone permission request in the check flow. */
-  setTimeout(()=>{
-    if(activeCheck !== rec) return;
-    try{ rec.start(); }
-    catch(e){ finish(); showRecError(panel, i, e.name || "unknown"); }
-  }, 900);
+  try{ recorder.start(); }
+  catch(e){ clearTimeout(autoStop); stopTracks(); finish(); showRecError(panel, i, "no-mic"); }
 }
 function showGrade(panel, i, heard){
   const s = lesson().sentences[i];
